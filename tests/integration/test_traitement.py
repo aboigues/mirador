@@ -1355,3 +1355,92 @@ class TestDeduplicationIssues:
         await _traitement(actions, writer, self._correcteur()).traiter(
             _message_workflow(conclusion="timed_out", head_branch="main"))
         assert len(actions.issues_ouvertes) == 1
+
+
+# --- Boucle de PR sur devsecops-lab (2026-12-09 et 2026-12-16) -----------------
+# Une CVE glibc dans l'image de base épinglée par digest : Mirador inventait un
+# digest, la CI de sa propre PR échouait, il analysait cet échec et ouvrait une
+# nouvelle PR toutes les trois minutes (devsecops-lab#55 à #84).
+
+_DIGEST_REEL = "a98128a57de944a72bd31fbc79b898edd5a5864d3652071d5bbd2160ab7d7dce"
+_DOCKERFILE_EPINGLE = f"FROM eclipse-temurin:25-jre-noble@sha256:{_DIGEST_REEL}\nUSER 10001\n"
+
+
+def _proposition_digest(digest: str) -> PropositionCorrection:
+    return PropositionCorrection(
+        type=TypeCorrection.PULL_REQUEST,
+        justification="CVE-2026-136270 dans libc6.",
+        titre_pr="fix: mettre à jour eclipse-temurin",
+        corps_pr="Nouveau digest.",
+        fichiers=[{
+            "chemin": "app/Dockerfile",
+            "contenu": _DOCKERFILE_EPINGLE.replace(_DIGEST_REEL, digest),
+        }],
+    )
+
+
+class TestPasDeBoucleSurSesPropresPR:
+    async def test_echec_sur_une_branche_mirador_n_est_ni_analyse_ni_corrige(self):
+        actions, writer = _ActionsFake(), _WriterFake()
+        correcteur = _CorrecteurFake(_proposition_digest("latest"))
+
+        await _traitement(actions, writer, correcteur).traiter(
+            _message_workflow(head_branch="mirador/fix-49856941159"))
+
+        assert correcteur.appels == 0
+        assert actions.prs == [] and actions.branches == []
+        assert actions.issues_ouvertes == [] and actions.relances == []
+
+    async def test_echec_sur_une_branche_mirador_reste_journalise(self):
+        writer = _WriterFake()
+
+        await _traitement(_ActionsFake(), writer, _CorrecteurFake(_proposition_digest("latest"))).traiter(
+            _message_workflow(head_branch="mirador/fix-49856941159"))
+
+        assert [e.type_evenement for e in writer.evenements] == [TypeEvenement.DETECTION]
+        assert writer.evenements[0].details["head_branch"] == "mirador/fix-49856941159"
+
+    async def test_une_branche_humaine_au_nom_voisin_reste_traitee(self):
+        correcteur = _CorrecteurFake(_proposition_digest("latest"))
+
+        await _traitement(_ActionsFake(), _WriterFake(), correcteur).traiter(
+            _message_workflow(head_branch="miradorable"))
+
+        assert correcteur.appels == 1
+
+
+class TestDigestInvente:
+    @pytest.mark.parametrize("digest", [
+        "b9d9e8f7a1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e",  # devsecops-lab#55
+        "latest",  # devsecops-lab#83
+        "PLACEHOLDER_DIGEST_UPDATED_BY_MIRADOR",
+    ])
+    async def test_un_digest_absent_du_fichier_est_escalade_sans_pr(self, digest):
+        actions = _ActionsFake(contenus={"app/Dockerfile": _DOCKERFILE_EPINGLE})
+
+        await _traitement(actions, _WriterFake(), _CorrecteurFake(_proposition_digest(digest))).traiter(
+            _message_workflow(head_branch="dependabot/maven/app"))
+
+        assert actions.prs == [] and actions.branches == []
+        assert len(actions.issues_ouvertes) == 1
+
+    async def test_approuver_un_digest_invente_ne_cree_rien(self):
+        actions = _ActionsFake(contenus={"app/Dockerfile": _DOCKERFILE_EPINGLE})
+        proposition = _proposition_digest("latest").model_dump()
+
+        await _traitement(
+            actions, _WriterFake(), _CorrecteurFake(_proposition_digest("latest")),
+            lire_proposition=lambda _: {"proposition": proposition, "workflow_run_id": 1},
+        ).traiter(_message_validation())
+
+        assert actions.prs == [] and actions.branches == []
+
+    async def test_un_correctif_qui_garde_le_digest_ouvre_la_pr(self):
+        actions = _ActionsFake(contenus={"app/Dockerfile": _DOCKERFILE_EPINGLE})
+        proposition = _proposition_digest(_DIGEST_REEL)
+        proposition.fichiers[0].contenu += "EXPOSE 8080\n"
+
+        await _traitement(actions, _WriterFake(), _CorrecteurFake(proposition)).traiter(
+            _message_workflow(head_branch="dependabot/maven/app"))
+
+        assert len(actions.prs) == 1

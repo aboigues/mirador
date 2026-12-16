@@ -23,6 +23,9 @@ _PATTERN_VERSION = re.compile(r"^(v?)(\d+(?:\.\d+)*)((?:[^\d.].*)?)$")
 _PATTERN_IMAGE_YAML = re.compile(r"""^\s*(?:-\s*)?image:\s*["']?([^\s"'#]+)""", re.MULTILINE)
 _PATTERN_IMAGE_FROM = re.compile(r"^\s*FROM\s+(?:--\S+\s+)*(\S+)", re.MULTILINE | re.IGNORECASE)
 
+# Digest écrit dans un fichier, valide ou non : `@sha256:latest` doit être vu.
+_PATTERN_DIGEST = re.compile(r"""@sha256:([^\s"'#]+)""")
+
 
 @dataclass(frozen=True)
 class ChangementImage:
@@ -149,3 +152,13 @@ def changements_images(avant: Optional[str], apres: str) -> list[ChangementImage
             apparues.remove(remplacante)
             changements.append(ChangementImage(image, ancien, remplacante[1]))
     return changements
+
+
+def digests_introduits(avant: Optional[str], apres: str) -> list[str]:
+    """Digests d'image présents dans `apres` et absents d'`avant`.
+
+    Un digest ne se devine pas : celui qu'écrit le Correcteur, qui n'interroge
+    aucun registre, est forcément inventé (devsecops-lab#55 à #84).
+    """
+    connus = set(_PATTERN_DIGEST.findall(avant or ""))
+    return sorted(set(_PATTERN_DIGEST.findall(apres)) - connus)

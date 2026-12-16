@@ -28,6 +28,7 @@ from src.domaine.regle import RegleDiagnostic
 from src.domaine.tag_image import (
     candidats,
     changements_images,
+    digests_introduits,
     est_retrogradation,
     nom_docker_hub,
     prefixe_recherche,
@@ -58,6 +59,8 @@ _CHEMIN_WORKFLOW_MESURE = f".github/workflows/{_WORKFLOW_MESURE_IMAGES}"
 # `run-name` du workflow de mesure : il porte la branche poussée, que le
 # payload workflow_run ne donne pas (son head_branch est la branche de base).
 _PATTERN_RUN_MESURE = re.compile(r"^Mirador Mesure Images — (mirador/fix-\d+)$")
+# Branches poussées par Mirador (ou par ses workflows) dans le dépôt surveillé.
+_PREFIXE_BRANCHE_MIRADOR = "mirador/"
 # Trailers du commit de mesure : rattachent la PR à l'anomalie et à l'Issue.
 _PATTERN_TRAILER = re.compile(r"^Mirador-(Anomalie|Issue): (\S+)$")
 # Reconstruit et republie les images durcies du dépôt (docker/hardened/) avec
@@ -173,6 +176,9 @@ class Traitement:
             # Un échec de la mesure, lui, suit le chemin normal d'analyse.
             await self._ouvrir_pull_request_mesuree(message, depot, depot_nom)
             return
+        if self._head_branch_courante.startswith(_PREFIXE_BRANCHE_MIRADOR):
+            self._journaliser_echec_de_sa_propre_pr(message, depot, depot_nom)
+            return
         if await self._run_mort_ne_pendant_une_panne(message, depot_nom, depot.installation_id):
             return
 
@@ -195,6 +201,27 @@ class Traitement:
             await self._intervenir(anomalie, depot, depot_nom, extrait_log, regles, noms_jobs)
         else:  # NOTIFIER_ET_ATTENDRE ou VALIDATION_HUMAINE_REQUISE
             await self._escalader(anomalie, depot, depot_nom, extrait_log, regles, noms_jobs=noms_jobs)
+
+    def _journaliser_echec_de_sa_propre_pr(
+        self, message: dict[str, Any], depot: Any, depot_nom: str
+    ) -> None:
+        """Trace l'échec de CI d'une PR ouverte par Mirador, sans l'analyser.
+
+        Corriger son propre correctif boucle sans fin : chaque PR fautive fait
+        échouer la CI, ce qui en ouvre une autre (devsecops-lab#55 à #84, une
+        toutes les trois minutes). Le check rouge reste visible sur la PR, que
+        seul un humain peut fusionner.
+        """
+        anomalie = self._detecteur.detecter(message, depot.id, [])
+        if anomalie is None:
+            return
+        log.info("traitement.echec_pr_mirador", depot=depot_nom,
+                 run_id=anomalie.workflow_run_id, branche=self._head_branch_courante)
+        self._journaliser(
+            TypeEvenement.DETECTION, anomalie, depot_nom, "SUCCÈS",
+            details={"head_branch": self._head_branch_courante,
+                     "motif": "échec sur une branche de Mirador : ni analyse ni correctif"},
+        )
 
     async def _run_mort_ne_pendant_une_panne(
         self, message: dict[str, Any], depot_nom: str, installation_id: int
@@ -462,6 +489,18 @@ class Traitement:
                 proposition=proposition, noms_jobs=noms_jobs,
             )
             return
+        if (
+            proposition.type == TypeCorrection.PULL_REQUEST
+            and await self._digests_inventes(
+                proposition.model_dump(), depot_nom,
+                anomalie_branche(anomalie), depot.installation_id,
+            )
+        ):
+            await self._escalader(
+                anomalie, depot, depot_nom, extrait_log, regles,
+                proposition=proposition, noms_jobs=noms_jobs,
+            )
+            return
         anomalie.demarrer_traitement()
 
         if proposition.type == TypeCorrection.PULL_REQUEST:
@@ -699,6 +738,9 @@ class Traitement:
         if not fichiers:
             return _ACTION_NON_MATERIALISABLE
 
+        if await self._digests_inventes(proposition, depot_nom, branche_cible, inst):
+            return _ACTION_NON_MATERIALISABLE
+
         cibles = await self._cibles_mesure(proposition, depot_nom, branche_cible, inst)
         if cibles:
             await self._actions.declencher_workflow(
@@ -789,6 +831,27 @@ class Traitement:
             details={"branche": branche, "pull_request": pr.get("html_url")},
             delivery_id=self._delivery_courant,
         )])
+
+    async def _digests_inventes(
+        self, proposition: dict[str, Any], depot_nom: str, branche: str,
+        installation_id: int,
+    ) -> list[str]:
+        """Digests que les `fichiers` proposés ajoutent au contenu de `branche`.
+
+        Le Correcteur n'interroge aucun registre : un tel digest est inventé, et
+        le correctif ne doit donc jamais être matérialisé.
+        """
+        inventes: list[str] = []
+        for fichier in proposition.get("fichiers") or []:
+            if not digests_introduits(None, fichier["contenu"]):
+                continue  # aucun digest : inutile de payer la lecture
+            avant = await self._actions.lire_fichier(
+                depot_nom, fichier["chemin"], branche, installation_id
+            )
+            inventes += digests_introduits(avant, fichier["contenu"])
+        if inventes:
+            log.warning("correcteur.digest_invente", depot=depot_nom, digests=inventes)
+        return inventes
 
     async def _cibles_mesure(
         self, proposition: dict[str, Any], depot_nom: str, branche: str,
